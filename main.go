@@ -119,13 +119,21 @@ func runSpeedReader(words []string, wpm int, timeLimit time.Duration) error {
 	if err != nil {
 		return fmt.Errorf("failed to open /dev/tty: %w", err)
 	}
-	defer tty.Close()
+	defer func() {
+		if err := tty.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to close tty: %v\n", err)
+		}
+	}()
 
 	oldState, err := term.MakeRaw(int(tty.Fd()))
 	if err != nil {
 		return fmt.Errorf("failed to set terminal to raw mode: %w", err)
 	}
-	defer term.Restore(int(tty.Fd()), oldState)
+	defer func() {
+		if err := term.Restore(int(tty.Fd()), oldState); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to restore terminal: %v\n", err)
+		}
+	}()
 
 	baseDelay := time.Duration(60000/wpm) * time.Millisecond
 
@@ -149,7 +157,9 @@ func runSpeedReader(words []string, wpm int, timeLimit time.Duration) error {
 
 	showInitialFocus := true
 
-	for i, word := range words {
+	for i := 0; i < len(words); i++ {
+		word := words[i]
+
 		if showInitialFocus {
 			displayWord(word, true, tty)
 			time.Sleep(initialFocusTime)
