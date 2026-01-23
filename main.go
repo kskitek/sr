@@ -1,0 +1,292 @@
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+	"unicode"
+
+	"golang.org/x/term"
+)
+
+const (
+	defaultWPM       = 300
+	initialFocusTime = 1500 * time.Millisecond
+	pauseMultiplier  = 2.0
+)
+
+type Config struct {
+	wpm      int
+	filePath string
+	input    io.Reader
+}
+
+func main() {
+	config := parseFlags()
+
+	words, err := readWords(config.input)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading input: %v\n", err)
+		os.Exit(1)
+	}
+
+	if len(words) == 0 {
+		fmt.Fprintln(os.Stderr, "No words to display")
+		os.Exit(1)
+	}
+
+	if err := runSpeedReader(words, config.wpm); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func parseFlags() *Config {
+	var wpm int
+	var filePath string
+
+	// Define both short and long versions
+	flag.IntVar(&wpm, "wpm", defaultWPM, "Words per minute")
+	flag.IntVar(&wpm, "w", defaultWPM, "Words per minute (shorthand)")
+
+	flag.StringVar(&filePath, "file", "", "Input file path (optional, uses stdin if not provided)")
+	flag.StringVar(&filePath, "f", "", "Input file path (shorthand)")
+
+	flag.Parse()
+
+	config := &Config{
+		wpm:      wpm,
+		filePath: filePath,
+	}
+
+	if filePath != "" {
+		file, err := os.Open(filePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error opening file: %v\n", err)
+			os.Exit(1)
+		}
+		config.input = file
+	} else {
+		config.input = os.Stdin
+	}
+
+	return config
+}
+
+func readWords(r io.Reader) ([]string, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Split(bufio.ScanWords)
+
+	var words []string
+	for scanner.Scan() {
+		word := scanner.Text()
+		if word != "" {
+			words = append(words, word)
+		}
+	}
+
+	return words, scanner.Err()
+}
+
+func runSpeedReader(words []string, wpm int) error {
+	// Open /dev/tty for terminal control (works with stdin pipes)
+	tty, err := os.Open("/dev/tty")
+	if err != nil {
+		return fmt.Errorf("failed to open /dev/tty: %w", err)
+	}
+	defer tty.Close()
+
+	oldState, err := term.MakeRaw(int(tty.Fd()))
+	if err != nil {
+		return fmt.Errorf("failed to set terminal to raw mode: %w", err)
+	}
+	defer term.Restore(int(tty.Fd()), oldState)
+
+	baseDelay := time.Duration(60000/wpm) * time.Millisecond
+
+	// Channel for keyboard input
+	keyPress := make(chan byte)
+	go readKeyboard(keyPress, tty)
+
+	// Clear screen and hide cursor
+	fmt.Print("\033[2J\033[?25l")
+	defer fmt.Print("\033[?25h") // Show cursor on exit
+
+	paused := false
+	showInitialFocus := true
+
+	for i, word := range words {
+		if showInitialFocus {
+			displayWord(word, true, tty)
+			time.Sleep(initialFocusTime)
+			showInitialFocus = false
+		}
+
+		displayWord(word, false, tty)
+
+		delay := calculateDelay(word, baseDelay)
+
+		// Wait for delay or pause
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+			// Continue to next word
+		case key := <-keyPress:
+			timer.Stop()
+			if key == ' ' {
+				paused = !paused
+				if paused {
+					// Show pause indicator
+					displayPaused(tty)
+					// Wait for unpause
+					for {
+						key := <-keyPress
+						if key == ' ' {
+							paused = false
+							showInitialFocus = true
+							break
+						} else if key == 'q' || key == 3 { // q or Ctrl+C
+							return nil
+						}
+					}
+					// Redisplay current word after unpause
+					i--
+					continue
+				}
+			} else if key == 'q' || key == 3 { // q or Ctrl+C
+				return nil
+			}
+		}
+	}
+
+	// Clear screen at end
+	fmt.Print("\033[2J\033[H")
+	fmt.Println("Reading complete!")
+
+	return nil
+}
+
+func readKeyboard(keyPress chan byte, tty *os.File) {
+	buf := make([]byte, 1)
+	for {
+		n, err := tty.Read(buf)
+		if err != nil {
+			return
+		}
+		if n > 0 {
+			keyPress <- buf[0]
+		}
+	}
+}
+
+func calculateDelay(word string, baseDelay time.Duration) time.Duration {
+	// Check if word ends with punctuation that requires extra pause
+	if len(word) == 0 {
+		return baseDelay
+	}
+
+	lastChar := rune(word[len(word)-1])
+	if isPausePunctuation(lastChar) {
+		return time.Duration(float64(baseDelay) * pauseMultiplier)
+	}
+
+	return baseDelay
+}
+
+func isPausePunctuation(r rune) bool {
+	return r == ',' || r == '.' || r == ';' || r == ':' || r == '?' || r == '!'
+}
+
+func displayWord(word string, isFocusTime bool, tty *os.File) {
+	width, height, err := term.GetSize(int(tty.Fd()))
+	if err != nil {
+		width = 80
+		height = 24
+	}
+
+	orp := calculateORP(word)
+
+	// Clear screen and move cursor to center
+	fmt.Print("\033[2J")
+
+	// Calculate vertical center
+	row := height / 2
+
+	// Calculate horizontal position
+	// We want the ORP character to be at the center of the screen
+	col := (width / 2) - orp
+
+	if col < 0 {
+		col = 0
+	}
+
+	// Move cursor to position
+	fmt.Printf("\033[%d;%dH", row, col)
+
+	// Display word with ORP highlighted
+	for i, char := range word {
+		if i == orp {
+			// Highlight ORP character with bold and color
+			fmt.Printf("\033[1;31m%c\033[0m", char)
+		} else {
+			fmt.Printf("%c", char)
+		}
+	}
+
+	fmt.Print("\033[H") // Move cursor to top-left
+}
+
+func displayPaused(tty *os.File) {
+	width, height, err := term.GetSize(int(tty.Fd()))
+	if err != nil {
+		width = 80
+		height = 24
+	}
+
+	fmt.Print("\033[2J")
+	row := height / 2
+	pauseText := "PAUSED - Press space to continue, q to quit"
+	col := (width / 2) - (len(pauseText) / 2)
+	if col < 0 {
+		col = 0
+	}
+
+	fmt.Printf("\033[%d;%dH", row, col)
+	fmt.Print("\033[1;33m" + pauseText + "\033[0m")
+	fmt.Print("\033[H")
+}
+
+func calculateORP(word string) int {
+	// Remove punctuation from the end for ORP calculation
+	cleanWord := strings.TrimRightFunc(word, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+
+	length := len([]rune(cleanWord))
+	if length == 0 {
+		return 0
+	}
+
+	// ORP formula: typically around 1/3 into the word (slightly left of center)
+	// For words 1-2 chars: first char
+	// For words 3-5 chars: second char
+	// For words 6-9 chars: third char
+	// For words 10-13 chars: fourth char
+	// For longer words: fifth char
+	switch {
+	case length <= 2:
+		return 0
+	case length <= 5:
+		return 1
+	case length <= 9:
+		return 2
+	case length <= 13:
+		return 3
+	default:
+		return 4
+	}
+}

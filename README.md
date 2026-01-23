@@ -1,0 +1,87 @@
+# Speed Reader CLI
+
+A terminal-based speed reading application written in Go that displays text word-by-word with Optical Recognition Point (ORP) highlighting.
+
+## Features
+
+- **Customizable reading speed**: Set words per minute (default: 300 WPM)
+- **ORP highlighting**: Highlights the optimal recognition point in each word for faster reading
+- **Smart pausing**: Automatically pauses longer at punctuation marks (.,;:?!)
+- **Pause/Resume**: Press spacebar to pause and resume reading
+- **Focus time**: Provides initial focus time before starting and after pauses
+- **Centered display**: Words appear in the center of your terminal
+- **Multiple input methods**: Read from file or stdin
+
+## Installation
+
+```bash
+go build -o speedreader
+```
+
+## Usage
+
+### Read from a file
+```bash
+./speedreader -file sample.txt
+./speedreader -f sample.txt        # short version
+```
+
+### Read from stdin (pipe)
+```bash
+cat sample.txt | ./speedreader
+echo "Hello world" | ./speedreader
+```
+
+**Note**: When piping input, the application automatically uses `/dev/tty` for keyboard controls, so pause/resume functionality works seamlessly.
+
+### Custom reading speed
+```bash
+./speedreader -file sample.txt -wpm 400
+./speedreader -f sample.txt -w 400  # short version
+```
+
+## Controls
+
+- **Space**: Pause/Resume reading
+- **Q** or **Ctrl+C**: Quit the application
+
+## How it works
+
+### Optical Recognition Point (ORP)
+The ORP is the optimal letter in a word where your eye should fixate for fastest recognition. The application highlights this character in red and centers it on the screen. ORP position varies by word length:
+- 1-2 chars: 1st character
+- 3-5 chars: 2nd character
+- 6-9 chars: 3rd character
+- 10-13 chars: 4th character
+- 14+ chars: 5th character
+
+### Smart Pausing
+Words ending with punctuation (.,;:?!) display for 2x the normal duration, allowing natural reading rhythm and comprehension.
+
+### Focus Time
+A 1.5-second focus period is provided at the start and after each pause to help you prepare and focus on the reading.
+
+## Options
+
+```
+-file, -f string
+    Input file path (optional, uses stdin if not provided)
+-wpm, -w int
+    Words per minute (default: 300)
+```
+
+## Examples
+
+```bash
+# Read at 250 WPM
+./speedreader -file book.txt -wpm 250
+./speedreader -f book.txt -w 250      # short version
+
+# Read from multiple files
+cat chapter1.txt chapter2.txt | ./speedreader -wpm 350
+cat chapter1.txt chapter2.txt | ./speedreader -w 350   # short version
+
+# Read faster
+./speedreader -file article.txt -wpm 500
+./speedreader -f article.txt -w 500   # short version
+```
