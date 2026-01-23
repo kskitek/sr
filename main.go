@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -30,10 +31,18 @@ type Config struct {
 type Word struct {
 	text              string
 	pauseAfterBlankLine bool
+	lineNumber        int
 }
 
 func main() {
 	config := parseFlags()
+
+	// Load bookmarks
+	bookmarkStore, err := LoadBookmarks()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Could not load bookmarks: %v\n", err)
+		bookmarkStore = make(BookmarkStore)
+	}
 
 	words, err := readWords(config.input)
 	if err != nil {
@@ -46,7 +55,28 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := runSpeedReader(words, config.wpm, config.timeLimit); err != nil {
+	// Get bookmark if file was specified
+	var startIndex int
+	if config.filePath != "" {
+		absPath, _ := filepath.Abs(config.filePath)
+		if lastLine, exists := GetBookmark(bookmarkStore, absPath); exists {
+			// Resume 5 lines before bookmark, but not before line 1
+			resumeLine := lastLine - 5
+			if resumeLine < 1 {
+				resumeLine = 1
+			}
+
+			// Find first word on or after resumeLine
+			for i, word := range words {
+				if word.lineNumber >= resumeLine {
+					startIndex = i
+					break
+				}
+			}
+		}
+	}
+
+	if err := runSpeedReader(words, config, bookmarkStore, startIndex); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -109,8 +139,10 @@ func readWords(r io.Reader) ([]Word, error) {
 	var words []Word
 	var lastLineWords []Word
 	sawBlankLine := false
+	lineNumber := 0
 
 	for scanner.Scan() {
+		lineNumber++
 		line := scanner.Text()
 		trimmedLine := strings.TrimSpace(line)
 
@@ -134,7 +166,11 @@ func readWords(r io.Reader) ([]Word, error) {
 			// Convert current line words to Word structs
 			lastLineWords = make([]Word, len(lineWords))
 			for i, word := range lineWords {
-				lastLineWords[i] = Word{text: word, pauseAfterBlankLine: false}
+				lastLineWords[i] = Word{
+					text:              word,
+					pauseAfterBlankLine: false,
+					lineNumber:        lineNumber,
+				}
 			}
 
 			sawBlankLine = false
@@ -149,7 +185,7 @@ func readWords(r io.Reader) ([]Word, error) {
 	return words, scanner.Err()
 }
 
-func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
+func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, startIndex int) error {
 	// Open /dev/tty for terminal control (works with stdin pipes)
 	tty, err := os.Open("/dev/tty")
 	if err != nil {
@@ -171,7 +207,7 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 		}
 	}()
 
-	baseDelay := time.Duration(60000/wpm) * time.Millisecond
+	baseDelay := time.Duration(60000/config.wpm) * time.Millisecond
 
 	// Channel for keyboard input
 	keyPress := make(chan byte)
@@ -179,10 +215,10 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 
 	// Time limit goroutine
 	var timeLimitExpired chan struct{}
-	if timeLimit > 0 {
+	if config.timeLimit > 0 {
 		timeLimitExpired = make(chan struct{})
 		go func() {
-			time.Sleep(timeLimit)
+			time.Sleep(config.timeLimit)
 			close(timeLimitExpired)
 		}()
 	}
@@ -193,7 +229,7 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 
 	showInitialFocus := true
 
-	for i := 0; i < len(words); i++ {
+	for i := startIndex; i < len(words); i++ {
 		wordData := words[i]
 		word := wordData.text
 
@@ -230,14 +266,93 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 						if key == ' ' {
 							showInitialFocus = true
 							break
+						} else if key == 'b' {
+							// Save bookmark
+							if config.filePath != "" && i < len(words) {
+								absPath, _ := filepath.Abs(config.filePath)
+								currentLine := words[i].lineNumber
+								UpdateBookmark(bookmarkStore, absPath, currentLine)
+								if err := SaveBookmarks(bookmarkStore); err != nil {
+									displayBookmarkError(tty, err)
+								} else {
+									displayBookmarkSaved(tty)
+								}
+								// Wait for key press to acknowledge
+								<-keyPress
+								displayPaused(tty)
+							}
 						} else if key == 'q' || key == 3 { // q or Ctrl+C
+							// Save bookmark before exit
+							if config.filePath != "" && i < len(words) {
+								absPath, _ := filepath.Abs(config.filePath)
+								currentLine := words[i].lineNumber
+								UpdateBookmark(bookmarkStore, absPath, currentLine)
+								SaveBookmarks(bookmarkStore)
+							}
 							return nil
 						}
 					}
 					// Redisplay current word after unpause
 					i--
 					continue
+				} else if key == 'b' {
+					// Save bookmark and pause
+					if config.filePath == "" {
+						// Show error if no file (reading from stdin)
+						displayBookmarkError(tty, fmt.Errorf("cannot bookmark stdin"))
+						<-keyPress
+					} else if i < len(words) {
+						absPath, err := filepath.Abs(config.filePath)
+						if err != nil {
+							displayBookmarkError(tty, err)
+							<-keyPress
+						} else {
+							currentLine := words[i].lineNumber
+							if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+								displayBookmarkError(tty, err)
+								<-keyPress
+							} else if err := SaveBookmarks(bookmarkStore); err != nil {
+								displayBookmarkError(tty, err)
+								<-keyPress
+							} else {
+								displayBookmarkSaved(tty)
+								// Wait for unpause
+								for {
+									key := <-keyPress
+									if key == ' ' {
+										showInitialFocus = true
+										break
+									} else if key == 'b' {
+										// Allow saving bookmark again while paused
+										currentLine := words[i].lineNumber
+										if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+											displayBookmarkError(tty, err)
+										} else if err := SaveBookmarks(bookmarkStore); err != nil {
+											displayBookmarkError(tty, err)
+										} else {
+											displayBookmarkSaved(tty)
+										}
+										// Wait for key press to acknowledge
+										<-keyPress
+										displayBookmarkSaved(tty)
+									} else if key == 'q' || key == 3 { // q or Ctrl+C
+										return nil
+									}
+								}
+							}
+						}
+					}
+					// Redisplay current word after unpause
+					i--
+					continue
 				} else if key == 'q' || key == 3 { // q or Ctrl+C
+					// Save bookmark before exit
+					if config.filePath != "" && i < len(words) {
+						absPath, _ := filepath.Abs(config.filePath)
+						currentLine := words[i].lineNumber
+						UpdateBookmark(bookmarkStore, absPath, currentLine)
+						SaveBookmarks(bookmarkStore)
+					}
 					return nil
 				}
 			case <-timeLimitExpired:
@@ -250,14 +365,36 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 					if key == ' ' {
 						showInitialFocus = true
 						break
+					} else if key == 'b' {
+						// Save bookmark
+						if config.filePath != "" && i < len(words) {
+							absPath, _ := filepath.Abs(config.filePath)
+							currentLine := words[i].lineNumber
+							UpdateBookmark(bookmarkStore, absPath, currentLine)
+							if err := SaveBookmarks(bookmarkStore); err != nil {
+								displayBookmarkError(tty, err)
+							} else {
+								displayBookmarkSaved(tty)
+							}
+							// Wait for key press to acknowledge
+							<-keyPress
+							displayTimeLimitPaused(tty)
+						}
 					} else if key == 'q' || key == 3 { // q or Ctrl+C
+						// Save bookmark before exit
+						if config.filePath != "" && i < len(words) {
+							absPath, _ := filepath.Abs(config.filePath)
+							currentLine := words[i].lineNumber
+							UpdateBookmark(bookmarkStore, absPath, currentLine)
+							SaveBookmarks(bookmarkStore)
+						}
 						return nil
 					}
 				}
 				// Restart time limit timer
 				timeLimitExpired = make(chan struct{})
 				go func(ch chan struct{}) {
-					time.Sleep(timeLimit)
+					time.Sleep(config.timeLimit)
 					close(ch)
 				}(timeLimitExpired)
 				// Redisplay current word after unpause
@@ -279,14 +416,93 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 						if key == ' ' {
 							showInitialFocus = true
 							break
+						} else if key == 'b' {
+							// Save bookmark
+							if config.filePath != "" && i < len(words) {
+								absPath, _ := filepath.Abs(config.filePath)
+								currentLine := words[i].lineNumber
+								UpdateBookmark(bookmarkStore, absPath, currentLine)
+								if err := SaveBookmarks(bookmarkStore); err != nil {
+									displayBookmarkError(tty, err)
+								} else {
+									displayBookmarkSaved(tty)
+								}
+								// Wait for key press to acknowledge
+								<-keyPress
+								displayPaused(tty)
+							}
 						} else if key == 'q' || key == 3 { // q or Ctrl+C
+							// Save bookmark before exit
+							if config.filePath != "" && i < len(words) {
+								absPath, _ := filepath.Abs(config.filePath)
+								currentLine := words[i].lineNumber
+								UpdateBookmark(bookmarkStore, absPath, currentLine)
+								SaveBookmarks(bookmarkStore)
+							}
 							return nil
 						}
 					}
 					// Redisplay current word after unpause
 					i--
 					continue
+				} else if key == 'b' {
+					// Save bookmark and pause
+					if config.filePath == "" {
+						// Show error if no file (reading from stdin)
+						displayBookmarkError(tty, fmt.Errorf("cannot bookmark stdin"))
+						<-keyPress
+					} else if i < len(words) {
+						absPath, err := filepath.Abs(config.filePath)
+						if err != nil {
+							displayBookmarkError(tty, err)
+							<-keyPress
+						} else {
+							currentLine := words[i].lineNumber
+							if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+								displayBookmarkError(tty, err)
+								<-keyPress
+							} else if err := SaveBookmarks(bookmarkStore); err != nil {
+								displayBookmarkError(tty, err)
+								<-keyPress
+							} else {
+								displayBookmarkSaved(tty)
+								// Wait for unpause
+								for {
+									key := <-keyPress
+									if key == ' ' {
+										showInitialFocus = true
+										break
+									} else if key == 'b' {
+										// Allow saving bookmark again while paused
+										currentLine := words[i].lineNumber
+										if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+											displayBookmarkError(tty, err)
+										} else if err := SaveBookmarks(bookmarkStore); err != nil {
+											displayBookmarkError(tty, err)
+										} else {
+											displayBookmarkSaved(tty)
+										}
+										// Wait for key press to acknowledge
+										<-keyPress
+										displayBookmarkSaved(tty)
+									} else if key == 'q' || key == 3 { // q or Ctrl+C
+										return nil
+									}
+								}
+							}
+						}
+					}
+					// Redisplay current word after unpause
+					i--
+					continue
 				} else if key == 'q' || key == 3 { // q or Ctrl+C
+					// Save bookmark before exit
+					if config.filePath != "" && i < len(words) {
+						absPath, _ := filepath.Abs(config.filePath)
+						currentLine := words[i].lineNumber
+						UpdateBookmark(bookmarkStore, absPath, currentLine)
+						SaveBookmarks(bookmarkStore)
+					}
 					return nil
 				}
 			}
@@ -296,6 +512,13 @@ func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 	// Clear screen at end
 	fmt.Print("\033[2J\033[H")
 	fmt.Println("Reading complete!")
+
+	// Remove bookmark when file is completely read
+	if config.filePath != "" {
+		absPath, _ := filepath.Abs(config.filePath)
+		DeleteBookmark(bookmarkStore, absPath)
+		SaveBookmarks(bookmarkStore)
+	}
 
 	return nil
 }
@@ -379,7 +602,7 @@ func displayPaused(tty *os.File) {
 
 	fmt.Print("\033[2J")
 	row := height / 2
-	pauseText := "PAUSED - Press space to continue, q to quit"
+	pauseText := "PAUSED - Press space to continue, b to bookmark, q to quit"
 	col := (width / 2) - (len(pauseText) / 2)
 	if col < 0 {
 		col = 0
@@ -387,6 +610,46 @@ func displayPaused(tty *os.File) {
 
 	fmt.Printf("\033[%d;%dH", row, col)
 	fmt.Print("\033[1;33m" + pauseText + "\033[0m")
+	fmt.Print("\033[H")
+}
+
+func displayBookmarkSaved(tty *os.File) {
+	width, height, err := term.GetSize(int(tty.Fd()))
+	if err != nil {
+		width = 80
+		height = 24
+	}
+
+	fmt.Print("\033[2J")
+	row := height / 2
+	bookmarkText := "BOOKMARK SAVED - Press any key to continue"
+	col := (width / 2) - (len(bookmarkText) / 2)
+	if col < 0 {
+		col = 0
+	}
+
+	fmt.Printf("\033[%d;%dH", row, col)
+	fmt.Print("\033[1;32m" + bookmarkText + "\033[0m")
+	fmt.Print("\033[H")
+}
+
+func displayBookmarkError(tty *os.File, err error) {
+	width, height, e := term.GetSize(int(tty.Fd()))
+	if e != nil {
+		width = 80
+		height = 24
+	}
+
+	fmt.Print("\033[2J")
+	row := height / 2
+	errorText := fmt.Sprintf("BOOKMARK ERROR: %v - Press any key to continue", err)
+	col := (width / 2) - (len(errorText) / 2)
+	if col < 0 {
+		col = 0
+	}
+
+	fmt.Printf("\033[%d;%dH", row, col)
+	fmt.Print("\033[1;31m" + errorText + "\033[0m")
 	fmt.Print("\033[H")
 }
 
@@ -399,7 +662,7 @@ func displayTimeLimitPaused(tty *os.File) {
 
 	fmt.Print("\033[2J")
 	row := height / 2
-	pauseText := "TIME LIMIT REACHED - Press space to continue, q to quit"
+	pauseText := "TIME LIMIT REACHED - Press space to continue, b to bookmark, q to quit"
 	col := (width / 2) - (len(pauseText) / 2)
 	if col < 0 {
 		col = 0
