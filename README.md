@@ -12,6 +12,8 @@ A terminal-based speed reading application that displays text word-by-word.
 - Pause/Resume with spacebar
 - Time-limited reading sessions
 - Read from file or stdin
+- Bookmarks: Automatically saves your position when reading from a file (press `b` to manually bookmark)
+- Saves reading Statistics
 
 ## Installation
 

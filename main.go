@@ -44,6 +44,13 @@ func main() {
 		bookmarkStore = make(BookmarkStore)
 	}
 
+	// Load daily statistics
+	statsStore, err := LoadStats()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Could not load statistics: %v\n", err)
+		statsStore = make(StatsStore)
+	}
+
 	words, err := readWords(config.input)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading input: %v\n", err)
@@ -76,7 +83,7 @@ func main() {
 		}
 	}
 
-	if err := runSpeedReader(words, config, bookmarkStore, startIndex); err != nil {
+	if err := runSpeedReader(words, config, bookmarkStore, statsStore, startIndex); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -185,7 +192,7 @@ func readWords(r io.Reader) ([]Word, error) {
 	return words, scanner.Err()
 }
 
-func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, startIndex int) error {
+func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, statsStore StatsStore, startIndex int) error {
 	// Open /dev/tty for terminal control (works with stdin pipes)
 	tty, err := os.Open("/dev/tty")
 	if err != nil {
@@ -204,6 +211,21 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 	defer func() {
 		if err := term.Restore(int(tty.Fd()), oldState); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to restore terminal: %v\n", err)
+		}
+	}()
+
+	// Initialize session statistics
+	stats := InitializeSession(startIndex)
+
+	// Track last read word index for saving stats on exit
+	lastReadIndex := startIndex
+
+	// Defer saving stats on exit
+	defer func() {
+		// End any active pause before saving
+		stats.EndPause()
+		if err := SaveSessionStats(statsStore, stats, lastReadIndex); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Could not save statistics: %v\n", err)
 		}
 	}()
 
@@ -230,6 +252,7 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 	showInitialFocus := true
 
 	for i := startIndex; i < len(words); i++ {
+		lastReadIndex = i // Track the last word we read
 		wordData := words[i]
 		word := wordData.text
 
@@ -259,11 +282,13 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 				timer.Stop()
 				if key == ' ' {
 					// Show pause indicator
-					displayPaused(tty)
+					stats.StartPause()
+					displayPausedWithStats(tty, stats, i)
 					// Wait for unpause
 					for {
 						key := <-keyPress
 						if key == ' ' {
+							stats.EndPause()
 							showInitialFocus = true
 							break
 						} else if key == 'b' {
@@ -271,24 +296,26 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 							if config.filePath != "" && i < len(words) {
 								absPath, _ := filepath.Abs(config.filePath)
 								currentLine := words[i].lineNumber
-								UpdateBookmark(bookmarkStore, absPath, currentLine)
-								if err := SaveBookmarks(bookmarkStore); err != nil {
+								if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+									displayBookmarkError(tty, err)
+								} else if err := SaveBookmarks(bookmarkStore); err != nil {
 									displayBookmarkError(tty, err)
 								} else {
 									displayBookmarkSaved(tty)
 								}
 								// Wait for key press to acknowledge
 								<-keyPress
-								displayPaused(tty)
+								displayPausedWithStats(tty, stats, i)
 							}
 						} else if key == 'q' || key == 3 { // q or Ctrl+C
 							// Save bookmark before exit
 							if config.filePath != "" && i < len(words) {
 								absPath, _ := filepath.Abs(config.filePath)
 								currentLine := words[i].lineNumber
-								UpdateBookmark(bookmarkStore, absPath, currentLine)
-								SaveBookmarks(bookmarkStore)
+								_ = UpdateBookmark(bookmarkStore, absPath, currentLine)
+								_ = SaveBookmarks(bookmarkStore)
 							}
+							// Stats will be saved by deferred function
 							return nil
 						}
 					}
@@ -297,29 +324,35 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 					continue
 				} else if key == 'b' {
 					// Save bookmark and pause
+					stats.StartPause()
 					if config.filePath == "" {
 						// Show error if no file (reading from stdin)
 						displayBookmarkError(tty, fmt.Errorf("cannot bookmark stdin"))
 						<-keyPress
+						stats.EndPause()
 					} else if i < len(words) {
 						absPath, err := filepath.Abs(config.filePath)
 						if err != nil {
 							displayBookmarkError(tty, err)
 							<-keyPress
+							stats.EndPause()
 						} else {
 							currentLine := words[i].lineNumber
 							if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
 								displayBookmarkError(tty, err)
 								<-keyPress
+								stats.EndPause()
 							} else if err := SaveBookmarks(bookmarkStore); err != nil {
 								displayBookmarkError(tty, err)
 								<-keyPress
+								stats.EndPause()
 							} else {
 								displayBookmarkSaved(tty)
 								// Wait for unpause
 								for {
 									key := <-keyPress
 									if key == ' ' {
+										stats.EndPause()
 										showInitialFocus = true
 										break
 									} else if key == 'b' {
@@ -336,6 +369,7 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 										<-keyPress
 										displayBookmarkSaved(tty)
 									} else if key == 'q' || key == 3 { // q or Ctrl+C
+										// Stats will be saved by deferred function
 										return nil
 									}
 								}
@@ -350,19 +384,21 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 					if config.filePath != "" && i < len(words) {
 						absPath, _ := filepath.Abs(config.filePath)
 						currentLine := words[i].lineNumber
-						UpdateBookmark(bookmarkStore, absPath, currentLine)
-						SaveBookmarks(bookmarkStore)
+						_ = UpdateBookmark(bookmarkStore, absPath, currentLine)
+						_ = SaveBookmarks(bookmarkStore)
 					}
 					return nil
 				}
 			case <-timeLimitExpired:
 				timer.Stop()
 				// Show time limit pause indicator
-				displayTimeLimitPaused(tty)
+				stats.StartPause()
+				displayTimeLimitPausedWithStats(tty, stats, i)
 				// Wait for unpause
 				for {
 					key := <-keyPress
 					if key == ' ' {
+						stats.EndPause()
 						showInitialFocus = true
 						break
 					} else if key == 'b' {
@@ -370,24 +406,26 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 						if config.filePath != "" && i < len(words) {
 							absPath, _ := filepath.Abs(config.filePath)
 							currentLine := words[i].lineNumber
-							UpdateBookmark(bookmarkStore, absPath, currentLine)
-							if err := SaveBookmarks(bookmarkStore); err != nil {
+							if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+								displayBookmarkError(tty, err)
+							} else if err := SaveBookmarks(bookmarkStore); err != nil {
 								displayBookmarkError(tty, err)
 							} else {
 								displayBookmarkSaved(tty)
 							}
 							// Wait for key press to acknowledge
 							<-keyPress
-							displayTimeLimitPaused(tty)
+							displayTimeLimitPausedWithStats(tty, stats, i)
 						}
 					} else if key == 'q' || key == 3 { // q or Ctrl+C
 						// Save bookmark before exit
 						if config.filePath != "" && i < len(words) {
 							absPath, _ := filepath.Abs(config.filePath)
 							currentLine := words[i].lineNumber
-							UpdateBookmark(bookmarkStore, absPath, currentLine)
-							SaveBookmarks(bookmarkStore)
+							_ = UpdateBookmark(bookmarkStore, absPath, currentLine)
+							_ = SaveBookmarks(bookmarkStore)
 						}
+						// Stats will be saved by deferred function
 						return nil
 					}
 				}
@@ -409,11 +447,13 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 				timer.Stop()
 				if key == ' ' {
 					// Show pause indicator
-					displayPaused(tty)
+					stats.StartPause()
+					displayPausedWithStats(tty, stats, i)
 					// Wait for unpause
 					for {
 						key := <-keyPress
 						if key == ' ' {
+							stats.EndPause()
 							showInitialFocus = true
 							break
 						} else if key == 'b' {
@@ -421,24 +461,26 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 							if config.filePath != "" && i < len(words) {
 								absPath, _ := filepath.Abs(config.filePath)
 								currentLine := words[i].lineNumber
-								UpdateBookmark(bookmarkStore, absPath, currentLine)
-								if err := SaveBookmarks(bookmarkStore); err != nil {
+								if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
+									displayBookmarkError(tty, err)
+								} else if err := SaveBookmarks(bookmarkStore); err != nil {
 									displayBookmarkError(tty, err)
 								} else {
 									displayBookmarkSaved(tty)
 								}
 								// Wait for key press to acknowledge
 								<-keyPress
-								displayPaused(tty)
+								displayPausedWithStats(tty, stats, i)
 							}
 						} else if key == 'q' || key == 3 { // q or Ctrl+C
 							// Save bookmark before exit
 							if config.filePath != "" && i < len(words) {
 								absPath, _ := filepath.Abs(config.filePath)
 								currentLine := words[i].lineNumber
-								UpdateBookmark(bookmarkStore, absPath, currentLine)
-								SaveBookmarks(bookmarkStore)
+								_ = UpdateBookmark(bookmarkStore, absPath, currentLine)
+								_ = SaveBookmarks(bookmarkStore)
 							}
+							// Stats will be saved by deferred function
 							return nil
 						}
 					}
@@ -447,29 +489,35 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 					continue
 				} else if key == 'b' {
 					// Save bookmark and pause
+					stats.StartPause()
 					if config.filePath == "" {
 						// Show error if no file (reading from stdin)
 						displayBookmarkError(tty, fmt.Errorf("cannot bookmark stdin"))
 						<-keyPress
+						stats.EndPause()
 					} else if i < len(words) {
 						absPath, err := filepath.Abs(config.filePath)
 						if err != nil {
 							displayBookmarkError(tty, err)
 							<-keyPress
+							stats.EndPause()
 						} else {
 							currentLine := words[i].lineNumber
 							if err := UpdateBookmark(bookmarkStore, absPath, currentLine); err != nil {
 								displayBookmarkError(tty, err)
 								<-keyPress
+								stats.EndPause()
 							} else if err := SaveBookmarks(bookmarkStore); err != nil {
 								displayBookmarkError(tty, err)
 								<-keyPress
+								stats.EndPause()
 							} else {
 								displayBookmarkSaved(tty)
 								// Wait for unpause
 								for {
 									key := <-keyPress
 									if key == ' ' {
+										stats.EndPause()
 										showInitialFocus = true
 										break
 									} else if key == 'b' {
@@ -486,6 +534,7 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 										<-keyPress
 										displayBookmarkSaved(tty)
 									} else if key == 'q' || key == 3 { // q or Ctrl+C
+										// Stats will be saved by deferred function
 										return nil
 									}
 								}
@@ -500,8 +549,8 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 					if config.filePath != "" && i < len(words) {
 						absPath, _ := filepath.Abs(config.filePath)
 						currentLine := words[i].lineNumber
-						UpdateBookmark(bookmarkStore, absPath, currentLine)
-						SaveBookmarks(bookmarkStore)
+						_ = UpdateBookmark(bookmarkStore, absPath, currentLine)
+						_ = SaveBookmarks(bookmarkStore)
 					}
 					return nil
 				}
@@ -516,8 +565,8 @@ func runSpeedReader(words []Word, config *Config, bookmarkStore BookmarkStore, s
 	// Remove bookmark when file is completely read
 	if config.filePath != "" {
 		absPath, _ := filepath.Abs(config.filePath)
-		DeleteBookmark(bookmarkStore, absPath)
-		SaveBookmarks(bookmarkStore)
+		_ = DeleteBookmark(bookmarkStore, absPath)
+		_ = SaveBookmarks(bookmarkStore)
 	}
 
 	return nil
@@ -593,26 +642,6 @@ func displayWord(word string, isFocusTime bool, tty *os.File) {
 	fmt.Print("\033[H") // Move cursor to top-left
 }
 
-func displayPaused(tty *os.File) {
-	width, height, err := term.GetSize(int(tty.Fd()))
-	if err != nil {
-		width = 80
-		height = 24
-	}
-
-	fmt.Print("\033[2J")
-	row := height / 2
-	pauseText := "PAUSED - Press space to continue, b to bookmark, q to quit"
-	col := (width / 2) - (len(pauseText) / 2)
-	if col < 0 {
-		col = 0
-	}
-
-	fmt.Printf("\033[%d;%dH", row, col)
-	fmt.Print("\033[1;33m" + pauseText + "\033[0m")
-	fmt.Print("\033[H")
-}
-
 func displayBookmarkSaved(tty *os.File) {
 	width, height, err := term.GetSize(int(tty.Fd()))
 	if err != nil {
@@ -653,23 +682,111 @@ func displayBookmarkError(tty *os.File, err error) {
 	fmt.Print("\033[H")
 }
 
-func displayTimeLimitPaused(tty *os.File) {
+func displayPausedWithStats(tty *os.File, stats *SessionStats, currentIndex int) {
 	width, height, err := term.GetSize(int(tty.Fd()))
 	if err != nil {
 		width = 80
 		height = 24
 	}
 
-	fmt.Print("\033[2J")
-	row := height / 2
-	pauseText := "TIME LIMIT REACHED - Press space to continue, b to bookmark, q to quit"
-	col := (width / 2) - (len(pauseText) / 2)
-	if col < 0 {
-		col = 0
+	wordsRead, activeTime, effectiveWPM := CalculateSessionStats(stats, currentIndex, true)
+
+	// Format time as human readable
+	minutes := int(activeTime.Minutes())
+	seconds := int(activeTime.Seconds()) % 60
+	timeStr := fmt.Sprintf("%dm %ds", minutes, seconds)
+
+	// Format WPM
+	wpmStr := fmt.Sprintf("%.0f", effectiveWPM)
+	if effectiveWPM < 1 {
+		wpmStr = "-"
 	}
 
-	fmt.Printf("\033[%d;%dH", row, col)
-	fmt.Print("\033[1;33m" + pauseText + "\033[0m")
+	fmt.Print("\033[2J") // Clear screen
+
+	row := height/2 - 3
+
+	// Display statistics
+	statsLines := []string{
+		"--- Session Statistics ---",
+		fmt.Sprintf("Words Read:     %d", wordsRead),
+		fmt.Sprintf("Reading Time:   %s", timeStr),
+		fmt.Sprintf("Effective WPM:  %s", wpmStr),
+		"",
+		"PAUSED",
+		"space: continue  b: bookmark  q: quit",
+	}
+
+	for i, line := range statsLines {
+		col := (width / 2) - (len(line) / 2)
+		if col < 0 {
+			col = 0
+		}
+		fmt.Printf("\033[%d;%dH", row+i, col)
+
+		// Color coding
+		if i == 0 || i == 5 {
+			// Title and PAUSED in yellow
+			fmt.Print("\033[1;33m" + line + "\033[0m")
+		} else if i >= 1 && i <= 3 {
+			// Stats in cyan
+			fmt.Print("\033[36m" + line + "\033[0m")
+		} else {
+			fmt.Print(line)
+		}
+	}
+
+	fmt.Print("\033[H") // Cursor to top-left
+}
+
+func displayTimeLimitPausedWithStats(tty *os.File, stats *SessionStats, currentIndex int) {
+	width, height, err := term.GetSize(int(tty.Fd()))
+	if err != nil {
+		width = 80
+		height = 24
+	}
+
+	wordsRead, activeTime, effectiveWPM := CalculateSessionStats(stats, currentIndex, true)
+
+	minutes := int(activeTime.Minutes())
+	seconds := int(activeTime.Seconds()) % 60
+	timeStr := fmt.Sprintf("%dm %ds", minutes, seconds)
+
+	wpmStr := fmt.Sprintf("%.0f", effectiveWPM)
+	if effectiveWPM < 1 {
+		wpmStr = "-"
+	}
+
+	fmt.Print("\033[2J")
+
+	row := height/2 - 3
+
+	statsLines := []string{
+		"--- Session Statistics ---",
+		fmt.Sprintf("Words Read:     %d", wordsRead),
+		fmt.Sprintf("Reading Time:   %s", timeStr),
+		fmt.Sprintf("Effective WPM:  %s", wpmStr),
+		"",
+		"TIME LIMIT REACHED",
+		"space: continue  b: bookmark  q: quit",
+	}
+
+	for i, line := range statsLines {
+		col := (width / 2) - (len(line) / 2)
+		if col < 0 {
+			col = 0
+		}
+		fmt.Printf("\033[%d;%dH", row+i, col)
+
+		if i == 0 || i == 5 {
+			fmt.Print("\033[1;33m" + line + "\033[0m")
+		} else if i >= 1 && i <= 3 {
+			fmt.Print("\033[36m" + line + "\033[0m")
+		} else {
+			fmt.Print(line)
+		}
+	}
+
 	fmt.Print("\033[H")
 }
 
