@@ -20,9 +20,10 @@ const (
 )
 
 type Config struct {
-	wpm      int
-	filePath string
-	input    io.Reader
+	wpm       int
+	filePath  string
+	input     io.Reader
+	timeLimit time.Duration
 }
 
 func main() {
@@ -39,7 +40,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := runSpeedReader(words, config.wpm); err != nil {
+	if err := runSpeedReader(words, config.wpm, config.timeLimit); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -48,6 +49,7 @@ func main() {
 func parseFlags() *Config {
 	var wpm int
 	var filePath string
+	var timeLimitStr string
 
 	// Define both short and long versions
 	flag.IntVar(&wpm, "wpm", defaultWPM, "Words per minute")
@@ -56,11 +58,30 @@ func parseFlags() *Config {
 	flag.StringVar(&filePath, "file", "", "Input file path (optional, uses stdin if not provided)")
 	flag.StringVar(&filePath, "f", "", "Input file path (shorthand)")
 
+	flag.StringVar(&timeLimitStr, "time", "", "Time limit for reading session (e.g., 5m, 30s, 1h)")
+	flag.StringVar(&timeLimitStr, "t", "", "Time limit for reading session (shorthand)")
+
 	flag.Parse()
 
+	// Parse time limit
+	var timeLimit time.Duration
+	if timeLimitStr != "" {
+		parsedDuration, err := time.ParseDuration(timeLimitStr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error parsing time limit: %v\n", err)
+			os.Exit(1)
+		}
+		if parsedDuration <= 0 {
+			fmt.Fprintf(os.Stderr, "Error: time limit must be positive\n")
+			os.Exit(1)
+		}
+		timeLimit = parsedDuration
+	}
+
 	config := &Config{
-		wpm:      wpm,
-		filePath: filePath,
+		wpm:       wpm,
+		filePath:  filePath,
+		timeLimit: timeLimit,
 	}
 
 	if filePath != "" {
@@ -92,7 +113,7 @@ func readWords(r io.Reader) ([]string, error) {
 	return words, scanner.Err()
 }
 
-func runSpeedReader(words []string, wpm int) error {
+func runSpeedReader(words []string, wpm int, timeLimit time.Duration) error {
 	// Open /dev/tty for terminal control (works with stdin pipes)
 	tty, err := os.Open("/dev/tty")
 	if err != nil {
@@ -112,11 +133,20 @@ func runSpeedReader(words []string, wpm int) error {
 	keyPress := make(chan byte)
 	go readKeyboard(keyPress, tty)
 
+	// Time limit goroutine
+	var timeLimitExpired chan struct{}
+	if timeLimit > 0 {
+		timeLimitExpired = make(chan struct{})
+		go func() {
+			time.Sleep(timeLimit)
+			close(timeLimitExpired)
+		}()
+	}
+
 	// Clear screen and hide cursor
 	fmt.Print("\033[2J\033[?25l")
 	defer fmt.Print("\033[?25h") // Show cursor on exit
 
-	paused := false
 	showInitialFocus := true
 
 	for i, word := range words {
@@ -130,23 +160,22 @@ func runSpeedReader(words []string, wpm int) error {
 
 		delay := calculateDelay(word, baseDelay)
 
-		// Wait for delay or pause
+		// Wait for delay, pause, or time limit
 		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-			// Continue to next word
-		case key := <-keyPress:
-			timer.Stop()
-			if key == ' ' {
-				paused = !paused
-				if paused {
+
+		if timeLimitExpired != nil {
+			select {
+			case <-timer.C:
+				// Continue to next word
+			case key := <-keyPress:
+				timer.Stop()
+				if key == ' ' {
 					// Show pause indicator
 					displayPaused(tty)
 					// Wait for unpause
 					for {
 						key := <-keyPress
 						if key == ' ' {
-							paused = false
 							showInitialFocus = true
 							break
 						} else if key == 'q' || key == 3 { // q or Ctrl+C
@@ -156,9 +185,58 @@ func runSpeedReader(words []string, wpm int) error {
 					// Redisplay current word after unpause
 					i--
 					continue
+				} else if key == 'q' || key == 3 { // q or Ctrl+C
+					return nil
 				}
-			} else if key == 'q' || key == 3 { // q or Ctrl+C
-				return nil
+			case <-timeLimitExpired:
+				timer.Stop()
+				// Show time limit pause indicator
+				displayTimeLimitPaused(tty)
+				// Wait for unpause
+				for {
+					key := <-keyPress
+					if key == ' ' {
+						showInitialFocus = true
+						break
+					} else if key == 'q' || key == 3 { // q or Ctrl+C
+						return nil
+					}
+				}
+				// Restart time limit timer
+				timeLimitExpired = make(chan struct{})
+				go func(ch chan struct{}) {
+					time.Sleep(timeLimit)
+					close(ch)
+				}(timeLimitExpired)
+				// Redisplay current word after unpause
+				i--
+				continue
+			}
+		} else {
+			select {
+			case <-timer.C:
+				// Continue to next word
+			case key := <-keyPress:
+				timer.Stop()
+				if key == ' ' {
+					// Show pause indicator
+					displayPaused(tty)
+					// Wait for unpause
+					for {
+						key := <-keyPress
+						if key == ' ' {
+							showInitialFocus = true
+							break
+						} else if key == 'q' || key == 3 { // q or Ctrl+C
+							return nil
+						}
+					}
+					// Redisplay current word after unpause
+					i--
+					continue
+				} else if key == 'q' || key == 3 { // q or Ctrl+C
+					return nil
+				}
 			}
 		}
 	}
@@ -250,6 +328,26 @@ func displayPaused(tty *os.File) {
 	fmt.Print("\033[2J")
 	row := height / 2
 	pauseText := "PAUSED - Press space to continue, q to quit"
+	col := (width / 2) - (len(pauseText) / 2)
+	if col < 0 {
+		col = 0
+	}
+
+	fmt.Printf("\033[%d;%dH", row, col)
+	fmt.Print("\033[1;33m" + pauseText + "\033[0m")
+	fmt.Print("\033[H")
+}
+
+func displayTimeLimitPaused(tty *os.File) {
+	width, height, err := term.GetSize(int(tty.Fd()))
+	if err != nil {
+		width = 80
+		height = 24
+	}
+
+	fmt.Print("\033[2J")
+	row := height / 2
+	pauseText := "TIME LIMIT REACHED - Press space to continue, q to quit"
 	col := (width / 2) - (len(pauseText) / 2)
 	if col < 0 {
 		col = 0

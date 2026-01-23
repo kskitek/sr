@@ -8,6 +8,7 @@ A terminal-based speed reading application written in Go that displays text word
 - **ORP highlighting**: Highlights the optimal recognition point in each word for faster reading
 - **Smart pausing**: Automatically pauses longer at punctuation marks (.,;:?!)
 - **Pause/Resume**: Press spacebar to pause and resume reading
+- **Time-limited sessions**: Set an optional time limit to automatically pause after a specified duration
 - **Focus time**: Provides initial focus time before starting and after pauses
 - **Centered display**: Words appear in the center of your terminal
 - **Multiple input methods**: Read from file or stdin
@@ -40,9 +41,15 @@ echo "Hello world" | ./speedreader
 ./speedreader -f sample.txt -w 400  # short version
 ```
 
+### With time limit
+```bash
+./speedreader -file sample.txt -time 5m
+./speedreader -f sample.txt -t 30s  # short version
+```
+
 ## Controls
 
-- **Space**: Pause/Resume reading
+- **Space**: Pause/Resume reading (also resumes after time limit is reached)
 - **Q** or **Ctrl+C**: Quit the application
 
 ## How it works
@@ -68,6 +75,8 @@ A 1.5-second focus period is provided at the start and after each pause to help 
     Input file path (optional, uses stdin if not provided)
 -wpm, -w int
     Words per minute (default: 300)
+-time, -t string
+    Time limit for reading session (e.g., 5m, 30s, 1h)
 ```
 
 ## Examples
@@ -84,4 +93,14 @@ cat chapter1.txt chapter2.txt | ./speedreader -w 350   # short version
 # Read faster
 ./speedreader -file article.txt -wpm 500
 ./speedreader -f article.txt -w 500   # short version
+
+# 5-minute reading session at 400 WPM
+./speedreader -file article.txt -wpm 400 -time 5m
+./speedreader -f article.txt -w 400 -t 5m   # short version
+
+# 30-second speed reading practice
+echo "Quick practice text here" | ./speedreader -w 500 -t 30s
+
+# Read with 10-minute time limit from stdin
+cat longbook.txt | ./speedreader -time 10m
 ```
