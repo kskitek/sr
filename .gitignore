@@ -1,1 +1,12 @@
+# Binaries
 sr
+speedreader
+
+# GoReleaser
+dist/
+*.tar.gz
+*.zip
+
+# IDE
+.idea/
+.vscode/

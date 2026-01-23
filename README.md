@@ -2,6 +2,8 @@
 
 A terminal-based speed reading application written in Go that displays text word-by-word with Optical Recognition Point (ORP) highlighting.
 
+**Platform Support:** Linux and macOS only. Windows is not supported due to terminal control requirements (`/dev/tty`).
+
 ## Features
 
 - **Customizable reading speed**: Set words per minute (default: 300 WPM)
@@ -14,6 +16,12 @@ A terminal-based speed reading application written in Go that displays text word
 - **Multiple input methods**: Read from file or stdin
 
 ## Installation
+
+### From Release (Recommended)
+
+Download the latest release for your platform from the [releases page](https://github.com/kskitek/sr/releases).
+
+### From Source
 
 ```bash
 go build -o speedreader
@@ -104,3 +112,42 @@ echo "Quick practice text here" | ./speedreader -w 500 -t 30s
 # Read with 10-minute time limit from stdin
 cat longbook.txt | ./speedreader -time 10m
 ```
+
+## Development
+
+### Building
+
+```bash
+go build -o speedreader
+```
+
+### Creating a Release
+
+Releases are automated using GoReleaser and GitHub Actions. To create a new release:
+
+1. Tag a new version:
+   ```bash
+   git tag -a v0.1.0 -m "Release v0.1.0"
+   git push origin v0.1.0
+   ```
+
+2. GitHub Actions will automatically:
+   - Build binaries for Linux and macOS (amd64 and arm64)
+   - Create release archives with checksums
+   - Publish the release on GitHub
+
+### Testing GoReleaser Locally
+
+Install GoReleaser:
+```bash
+go install github.com/goreleaser/goreleaser/v2@latest
+```
+
+Test the build without publishing:
+```bash
+goreleaser release --snapshot --clean
+```
+
+## License
+
+MIT License - see [LICENSE](LICENSE) file for details.
