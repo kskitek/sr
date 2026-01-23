@@ -6,7 +6,7 @@ A terminal-based speed reading application that displays text word-by-word.
 
 ## Features
 
-- Customizable reading speed (default: 300 WPM)
+- Customizable reading speed
 - ORP highlighting for faster reading
 - Smart pausing at punctuation marks
 - Pause/Resume with spacebar
@@ -41,3 +41,7 @@ Usage of ./sr:
   -wpm int
     	Words per minute (default 300)
 ```
+
+## Development
+
+This one is managed completely by Claude - I am not interested in really maintaining this project. It does what it does for me.

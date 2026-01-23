@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	defaultWPM       = 300
-	initialFocusTime = 1500 * time.Millisecond
-	pauseMultiplier  = 2.0
+	defaultWPM           = 300
+	initialFocusTime     = 1500 * time.Millisecond
+	pauseMultiplier      = 2.0
+	blankLinePauseMillis = 800
 )
 
 type Config struct {
@@ -24,6 +25,11 @@ type Config struct {
 	filePath  string
 	input     io.Reader
 	timeLimit time.Duration
+}
+
+type Word struct {
+	text              string
+	pauseAfterBlankLine bool
 }
 
 func main() {
@@ -98,22 +104,52 @@ func parseFlags() *Config {
 	return config
 }
 
-func readWords(r io.Reader) ([]string, error) {
+func readWords(r io.Reader) ([]Word, error) {
 	scanner := bufio.NewScanner(r)
-	scanner.Split(bufio.ScanWords)
+	var words []Word
+	var lastLineWords []Word
+	sawBlankLine := false
 
-	var words []string
 	for scanner.Scan() {
-		word := scanner.Text()
-		if word != "" {
-			words = append(words, word)
+		line := scanner.Text()
+		trimmedLine := strings.TrimSpace(line)
+
+		// Check if current line is blank
+		if trimmedLine == "" {
+			// Mark that we saw a blank line
+			sawBlankLine = true
+		} else {
+			// Split line into words
+			lineWords := strings.Fields(trimmedLine)
+
+			// If we saw a blank line before this non-blank line,
+			// mark the last word from the previous line for pause
+			if sawBlankLine && len(lastLineWords) > 0 {
+				lastLineWords[len(lastLineWords)-1].pauseAfterBlankLine = true
+			}
+
+			// Append previous line words if any
+			words = append(words, lastLineWords...)
+
+			// Convert current line words to Word structs
+			lastLineWords = make([]Word, len(lineWords))
+			for i, word := range lineWords {
+				lastLineWords[i] = Word{text: word, pauseAfterBlankLine: false}
+			}
+
+			sawBlankLine = false
 		}
+	}
+
+	// Don't forget to append the last line
+	if len(lastLineWords) > 0 {
+		words = append(words, lastLineWords...)
 	}
 
 	return words, scanner.Err()
 }
 
-func runSpeedReader(words []string, wpm int, timeLimit time.Duration) error {
+func runSpeedReader(words []Word, wpm int, timeLimit time.Duration) error {
 	// Open /dev/tty for terminal control (works with stdin pipes)
 	tty, err := os.Open("/dev/tty")
 	if err != nil {
@@ -158,7 +194,8 @@ func runSpeedReader(words []string, wpm int, timeLimit time.Duration) error {
 	showInitialFocus := true
 
 	for i := 0; i < len(words); i++ {
-		word := words[i]
+		wordData := words[i]
+		word := wordData.text
 
 		if showInitialFocus {
 			displayWord(word, true, tty)
@@ -169,6 +206,11 @@ func runSpeedReader(words []string, wpm int, timeLimit time.Duration) error {
 		displayWord(word, false, tty)
 
 		delay := calculateDelay(word, baseDelay)
+
+		// Add extra pause if this word is followed by a blank line
+		if wordData.pauseAfterBlankLine {
+			delay += blankLinePauseMillis * time.Millisecond
+		}
 
 		// Wait for delay, pause, or time limit
 		timer := time.NewTimer(delay)
