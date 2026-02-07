@@ -1,0 +1,22 @@
+# Maintainer: Krzysztof Skitek <kskitek@gmail.com>
+pkgname=sr-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Terminal-based speed reading application with ORP highlighting"
+arch=('x86_64' 'aarch64')
+url="https://github.com/kskitek/sr"
+license=('MIT')
+provides=('sr')
+conflicts=('sr')
+
+source_x86_64=("https://github.com/kskitek/sr/releases/download/v${pkgver}/sr_${pkgver}_Linux_x86_64.tar.gz")
+source_aarch64=("https://github.com/kskitek/sr/releases/download/v${pkgver}/sr_${pkgver}_Linux_arm64.tar.gz")
+
+sha256sums_x86_64=('5df177f3319ef6e3adf004cfc9e6e0260a317abfb00dd469646456a126a70195')
+sha256sums_aarch64=('9aad0f2b3fb1e8a803af77edae4c2c3a9909f444ad867fae522ae7b1134040b8')
+
+package() {
+    install -Dm755 "${srcdir}/sr" "${pkgdir}/usr/bin/sr"
+    install -Dm644 "${srcdir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

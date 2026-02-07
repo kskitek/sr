@@ -17,6 +17,22 @@ A terminal-based speed reading application that displays text word-by-word.
 
 ## Installation
 
+### Arch Linux (AUR)
+
+Using an AUR helper like `yay` or `paru`:
+
+```bash
+yay -S sr-bin
+```
+
+Manual installation from AUR:
+
+```bash
+git clone https://aur.archlinux.org/sr-bin.git
+cd sr-bin
+makepkg -si
+```
+
 ### From Release
 
 Download the latest release from [releases page](https://github.com/kskitek/sr/releases).
